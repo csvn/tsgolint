@@ -104,3 +104,121 @@ jobs:
       - uses: crate-ci/typos@bee27e3a4fd1ea2111cf90ab89cd076c870fce14 # v1.48.0
         with:
           files: .
+
+  # TEMPORARY: benchmarks the await-thenable memoization by comparing this
+  # branch against main. Remove together with cmd/tsgolint/await_thenable_bench_test.go
+  # before any upstream PR.
+  benchmark:
+    name: Benchmark (await-thenable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0 # required for git am --3way to work properly
+          submodules: true
+          persist-credentials: false
+
+      - uses: oxc-project/setup-node@4c588e9266bd930b6ddc34307df0659ed511d187 # v1.3.1
+
+      - uses: ./.github/actions/setup
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Benchmark patched (this branch)
+        run: go test -run='^$' -bench=BenchmarkAwaitThenable -benchmem -count=8 ./cmd/tsgolint/ | tee new.txt
+
+      - name: Revert optimization to baseline (keep benchmark)
+        run: |
+          git fetch --no-tags origin main
+          git checkout origin/main -- internal/rules/await_thenable/await_thenable.go internal/utils/ts_api_utils.go
+
+      - name: Benchmark baseline (main)
+        run: go test -run='^$' -bench=BenchmarkAwaitThenable -benchmem -count=8 ./cmd/tsgolint/ | tee old.txt
+
+      - name: Compare (baseline -> patched)
+        run: |
+          BENCHSTAT="$(go env GOPATH)/bin/benchstat"
+          {
+            echo '### await-thenable benchmark (baseline main -> patched branch)'
+            echo '```'
+            "$BENCHSTAT" old.txt new.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # TEMPORARY: real-project per-rule timings for await-thenable, comparing this
+  # branch against main on real open-source TypeScript projects. Answers "is it
+  # actually faster on real code, not just the synthetic best case?".
+  # Remove before any upstream PR.
+  benchmark-real:
+    name: Benchmark real projects (await-thenable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0 # required for git am --3way to work properly
+          submodules: true
+          persist-credentials: false
+
+      - uses: oxc-project/setup-node@4c588e9266bd930b6ddc34307df0659ed511d187 # v1.3.1
+
+      - uses: ./.github/actions/setup
+
+      - name: Build baseline + patched binaries
+        run: |
+          go build -o "$RUNNER_TEMP/tsgolint-new" ./cmd/tsgolint
+          git fetch --no-tags origin main
+          git checkout origin/main -- internal/rules/await_thenable/await_thenable.go internal/utils/ts_api_utils.go
+          go build -o "$RUNNER_TEMP/tsgolint-old" ./cmd/tsgolint
+          git checkout HEAD -- internal/rules/await_thenable/await_thenable.go internal/utils/ts_api_utils.go
+
+      - name: Clone + install real projects
+        run: |
+          git clone --single-branch --depth 1 --branch 0.3.22 https://github.com/typeorm/typeorm "$RUNNER_TEMP/typeorm"
+          ( cd "$RUNNER_TEMP/typeorm" && npm install --ignore-scripts --no-audit --no-fund )
+          git clone --single-branch --depth 1 --branch v3.5.13 https://github.com/vuejs/core "$RUNNER_TEMP/vuejs"
+          ( cd "$RUNNER_TEMP/vuejs" && pnpm install --ignore-scripts )
+
+      - name: await-thenable timings (baseline -> patched, best of 5)
+        run: |
+          set -uo pipefail
+          OLD="$RUNNER_TEMP/tsgolint-old"; NEW="$RUNNER_TEMP/tsgolint-new"
+          # Extract the best (minimum) await-thenable time in ms over 5 runs.
+          bestms() {
+            local bin="$1" dir="$2" cfg="$3" best="" v
+            for _ in 1 2 3 4 5; do
+              v=$( ( cd "$dir" && "$bin" --tsconfig "$cfg" --debug timings 2>/dev/null ) \
+                   | awk '/Rule timings:/{f=1} f' \
+                   | awk '$1=="await-thenable"{print $2}' )
+              [ -n "$v" ] || continue
+              if [ -z "$best" ] || awk "BEGIN{exit !($v < $best)}"; then best="$v"; fi
+            done
+            echo "$best"
+          }
+          {
+            echo '### await-thenable real-project timings (best of 5, lower is better)'
+            echo ''
+            echo '| Project | baseline main (ms) | patched (ms) | change |'
+            echo '|---|--:|--:|--:|'
+            for entry in "typeorm (async-heavy)|$RUNNER_TEMP/typeorm|./tsconfig.json" "vuejs/core (less-async control)|$RUNNER_TEMP/vuejs|./tsconfig.json"; do
+              IFS='|' read -r name dir cfg <<< "$entry"
+              old=$(bestms "$OLD" "$dir" "$cfg")
+              new=$(bestms "$NEW" "$dir" "$cfg")
+              if [ -n "$old" ] && [ -n "$new" ]; then
+                pct=$(awk "BEGIN{printf \"%+.1f%%\", ($new-$old)/$old*100}")
+                echo "| $name | $old | $new | $pct |"
+              else
+                echo "| $name | ${old:-n/a} | ${new:-n/a} | n/a |"
+              fi
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Full timing table context (typeorm, patched)
+        run: |
+          NEW="$RUNNER_TEMP/tsgolint-new"
+          echo '```'
+          ( cd "$RUNNER_TEMP/typeorm" && "$NEW" --tsconfig ./tsconfig.json --debug timings 2>/dev/null ) \
+            | awk '/Rule timings:/{f=1} f' | head -n 15
+          echo '```'
