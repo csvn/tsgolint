@@ -162,7 +162,8 @@ func IsThenableType(
 
 		for _, subTypePart := range UnionTypeParts(thenType) {
 			for _, signature := range checker.Checker_getSignaturesOfType(typeChecker, subTypePart, checker.SignatureKindCall) {
-				if len(checker.Signature_parameters(signature)) != 0 && IsCallback(typeChecker, checker.Signature_parameters(signature)[0], node) {
+				params := checker.Signature_parameters(signature)
+				if len(params) != 0 && IsCallback(typeChecker, params[0], node) {
 					return true
 				}
 			}

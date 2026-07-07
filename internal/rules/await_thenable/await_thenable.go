@@ -97,11 +97,29 @@ var promiseAggregatorMethods = []string{
 var AwaitThenableRule = rule.Rule{
 	Name: "await-thenable",
 	Run: func(ctx rule.RuleContext, options any) rule.RuleListeners {
+		// Lazily-allocated, per-file memo of NeedsToBeAwaited results keyed by
+		// the interned *checker.Type. Awaiting the same type (e.g. Promise<T>)
+		// recurs frequently within a file, and the checker interns types, so
+		// pointer identity is a valid cache key. The result depends only on the
+		// type (the node is used solely to resolve the location-independent
+		// `then` method symbol), so caching by type is behavior-preserving.
+		// Allocated on first await so files with no await expressions pay
+		// nothing (see prefer-optional-chain for the same lazy-alloc pattern).
+		var awaitableCache map[*checker.Type]utils.TypeAwaitable
+
 		return rule.RuleListeners{
 			ast.KindAwaitExpression: func(node *ast.Node) {
 				awaitArgument := node.AsAwaitExpression().Expression
 				awaitArgumentType := ctx.TypeChecker.GetTypeAtLocation(awaitArgument)
-				certainty := utils.NeedsToBeAwaited(ctx.TypeChecker, awaitArgument, awaitArgumentType)
+
+				certainty, cached := awaitableCache[awaitArgumentType]
+				if !cached {
+					certainty = utils.NeedsToBeAwaited(ctx.TypeChecker, awaitArgument, awaitArgumentType)
+					if awaitableCache == nil {
+						awaitableCache = make(map[*checker.Type]utils.TypeAwaitable)
+					}
+					awaitableCache[awaitArgumentType] = certainty
+				}
 
 				if certainty == utils.TypeAwaitableNever {
 					awaitTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos())
